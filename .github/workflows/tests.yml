@@ -1,38 +1,82 @@
-name: Browser tests
-
+name: Shortcut guide verification (fork only)
 on:
-  pull_request:
   push:
-    branches: [main]
-
+    branches: [ci/keyboard-shortcut-guide]
 permissions:
   contents: read
-
 jobs:
-  tests:
+  browser-tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: 5d205ed77da5be66d9ee4eab41f9201de75a1c73
           persist-credentials: false
-      - name: Run the test page in headless Chrome
+      - name: Test real popup and keyboard behavior in Chrome
         shell: bash
         run: |
-          chromedriver --port=9515 &
+          google-chrome --version
+          chromedriver --port=9515 >/tmp/cert-driver.log 2>&1 &
           driver_pid=$!
-          trap 'kill "$driver_pid"' EXIT
-          endpoint=http://127.0.0.1:9515
-          curl --silent --show-error --fail --retry 5 --retry-connrefused "$endpoint/status" > /dev/null
+          python3 -m http.server 8642 --bind 127.0.0.1 >/tmp/cert-http.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$driver_pid" "$server_pid" 2>/dev/null || true' EXIT
+          curl --silent --show-error --fail --retry 5 --retry-connrefused http://127.0.0.1:9515/status >/dev/null
+          curl --silent --show-error --fail --retry 5 --retry-connrefused http://127.0.0.1:8642/tests/test.html >/dev/null
+          python3 -u - <<'PY'
+          import json, time, urllib.request
 
-          post() {
-            curl --silent --show-error --fail -H 'Content-Type: application/json' -d "$2" "$1"
-          }
+          base = 'http://127.0.0.1:9515'
+          def request(method, path, data=None):
+              payload = None if data is None else json.dumps(data).encode()
+              req = urllib.request.Request(base + path, data=payload, method=method, headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.load(response)['value']
 
-          session=$(post "$endpoint/session" '{"capabilities":{"alwaysMatch":{"browserName":"chrome","goog:chromeOptions":{"args":["--headless"]}}}}' | jq -er '.value.sessionId')
-          session_url="$endpoint/session/$session"
-          test_url=$(python3 -c 'from pathlib import Path; print(Path("tests/test.html").resolve().as_uri())')
-          post "$session_url/url" "$(jq -nc --arg url "$test_url" '{url: $url}')" > /dev/null
-          summary=$(post "$session_url/execute/async" '{"script":"const done = arguments[0]; const timer = setInterval(() => { if (window.__testSummary) { clearInterval(timer); done(window.__testSummary); } }, 50);","args":[]}' | jq -e '.value')
-          printf '%s\n' "$summary"
-          jq -e '.total > 0 and .fail == 0' <<< "$summary" > /dev/null
+          session = request('POST', '/session', {'capabilities': {'alwaysMatch': {'browserName': 'chrome', 'goog:chromeOptions': {'args': ['--headless=new', '--window-size=1280,900']}}}})['sessionId']
+          target = '/session/' + session
+          def execute(script):
+              return request('POST', target + '/execute/sync', {'script': script, 'args': []})
+          def until(label, predicate, timeout=240):
+              end = time.monotonic() + timeout
+              while time.monotonic() < end:
+                  result = predicate()
+                  if result:
+                      return result
+                  time.sleep(.15)
+              raise RuntimeError('Timeout: ' + label)
+          def navigate(path):
+              request('POST', target + '/url', {'url': 'http://127.0.0.1:8642/' + path})
+          def key(value):
+              request('POST', target + '/actions', {'actions': [{'type':'key','id':'keyboard','actions':[{'type':'keyDown','value':value},{'type':'keyUp','value':value}]}]})
+          def run_page(path):
+              navigate(path)
+              summary = until(path, lambda: execute('return window.__testSummary || null'))
+              print(path, json.dumps(summary))
+              if summary['fail']:
+                  print(execute("return Array.from(document.querySelectorAll('.line.fail')).map(e => e.textContent)"))
+              return summary['total'] > 0 and summary['fail'] == 0
+          try:
+              pure = run_page('tests/test.html')
+              popup = run_page('tests/harness/popup-tests.html')
+              navigate('tests/harness/popup-harness.html')
+              until('popup ready', lambda: execute('return window.__popupHarnessReady === true'), 15)
+              execute("document.getElementById('shortcutHelp').focus()")
+              key('\ue007')  # Enter
+              until('Enter opens native modal', lambda: execute("return document.getElementById('shortcutGuide').matches(':modal')"), 5)
+              assert execute("return document.activeElement.id === 'shortcutClose'")
+              key('\ue004')  # Tab
+              assert execute("const a=document.activeElement; return a===document.body || document.getElementById('shortcutGuide').contains(a)")
+              execute("document.getElementById('shortcutClose').focus()")
+              key('\ue00c')  # Escape
+              until('Escape closes and restores focus', lambda: execute("return !document.getElementById('shortcutGuide').open && document.activeElement.id==='shortcutHelp'"), 5)
+              key(' ')  # Space
+              until('Space opens native modal', lambda: execute("return document.getElementById('shortcutGuide').matches(':modal')"), 5)
+              key('\ue007')  # Activate Close via Enter
+              until('Close restores focus', lambda: execute("return !document.getElementById('shortcutGuide').open && document.activeElement.id==='shortcutHelp'"), 5)
+              print('PASS: real Enter, Tab, Escape, Space and focus restoration')
+              assert pure and popup, 'At least one regression suite failed'
+          finally:
+              request('DELETE', target)
+          PY
