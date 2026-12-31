@@ -2,6 +2,9 @@ name: Shortcut guide verification (fork only)
 on:
   push:
     branches: [ci/keyboard-shortcut-guide]
+concurrency:
+  group: shortcut-guide-verification
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
